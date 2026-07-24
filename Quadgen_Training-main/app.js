@@ -1,15 +1,14 @@
 /* ============================= STATE ============================= */
 var user = { name:"", empid:"", email:"" };
-var results = {
-  compliance: { done:false, score:0, total:15, pass:false },
-  cyber: { done:false, score:0, total:25, pass:false }
-};
-var currentModule = null;
+var results = {}; // dynamic, keyed by moduleId: { [moduleId]: {done,score,total,pass} }
+var allModules = []; // cached list of modules fetched from the backend
+var currentModuleId = null;
+var currentModuleData = null; // { module, topics, questions } for the module currently being viewed
 var currentTopicIndex = 0;
 var quizAnswers = {};
 
-/* ============================= CONTENT: COMPLIANCE ============================= */
-var complianceTopics = [
+/* ============================= SEED CONTENT: COMPLIANCE (used only by "Seed Default Content") ============================= */
+var seedComplianceTopics = [
   {
     icon:"⚖️",
     title:"Code of Conduct & Business Ethics",
@@ -116,7 +115,7 @@ var complianceTopics = [
   }
 ];
 
-var complianceQuiz = [
+var seedComplianceQuiz = [
   {q:"What is the primary purpose of QuadGen's Code of Conduct?", options:["To restrict employee benefits","To set the minimum standard of honest and ethical behavior for everyone, regardless of seniority","To apply only to new employees during probation","To replace local laws where they are inconvenient"], correct:1},
   {q:"An employee is offered an expensive gift by a vendor just before a contract renewal. What should they do?", options:["Accept it quietly since it's a personal gift","Accept it and mention it later if asked","Politely decline and report it to the Ethics desk","Accept but split it with the team"], correct:2},
   {q:"Which of the following best describes sexual harassment under POSH policy?", options:["Only unwanted physical touching counts","Only in-person conduct is covered, not chat or email","Unwelcome verbal, non-verbal or physical conduct of a sexual nature, in any work setting","Only conduct that is intended to offend"], correct:2},
@@ -135,7 +134,7 @@ var complianceQuiz = [
 ];
 
 /* ============================= CONTENT: CYBER SECURITY ============================= */
-var cyberTopics = [
+var seedCyberTopics = [
   {
     icon:"🎣",
     title:"Phishing & Spear Phishing",
@@ -268,7 +267,7 @@ var cyberTopics = [
   }
 ];
 
-var cyberQuiz = [
+var seedCyberQuiz = [
   {q:"What is the key difference between phishing and spear phishing?", options:["Phishing only happens by phone","Spear phishing is a personalized attack referencing details specific to you or your organization","Phishing is always safe to click","Spear phishing only targets executives"], correct:1},
   {q:"Before clicking a link in an email, what is the safest first step?", options:["Click it quickly before it expires","Hover over it to preview the actual destination URL","Forward it to a coworker to test first","Reply asking if it's safe"], correct:1},
   {q:"An email creates urgency, saying your account will be suspended in 24 hours unless you click a link. This is most likely:", options:["A standard IT reminder","A phishing pressure tactic","Always a legitimate security notice","Something you should ignore without reporting"], correct:1},
@@ -452,7 +451,6 @@ function signIn(){
   } else {
     completeLogin();
     showScreen('home');
-    checkPriorResults();
   }
 }
 
@@ -477,10 +475,7 @@ function handleLogout(){
 }
 
 function resetResultsState(){
-  results = {
-    compliance: { done:false, score:0, total:15, pass:false },
-    cyber: { done:false, score:0, total:25, pass:false }
-  };
+  results = {};
 }
 
 function showScreen(name){
@@ -490,60 +485,112 @@ function showScreen(name){
   document.getElementById('screen-module').classList.add('hidden');
   document.getElementById('screen-admin').classList.add('hidden');
   document.getElementById('screen-' + name).classList.remove('hidden');
-  if(name === 'home') updateHomeStatuses();
+  if(name === 'home') renderHomeModules();
   window.scrollTo(0,0);
 }
 
-function updateHomeStatuses(){
-  var c = document.getElementById('status-compliance');
-  var cy = document.getElementById('status-cyber');
-  var btnC = document.getElementById('btn-compliance');
-  var btnCy = document.getElementById('btn-cyber');
+/* ============================= HOME PAGE (dynamic modules) ============================= */
+function renderHomeModules(){
+  var container = document.getElementById('module-cards-container');
+  container.innerHTML = '<p style="color:var(--muted);font-size:13.5px;">Loading training modules…</p>';
 
-  if(results.compliance.done){
-    c.textContent = results.compliance.pass
-      ? 'Certified — ' + Math.round((results.compliance.score/results.compliance.total)*100) + '%'
-      : 'Attempted — retake required';
-    c.className = results.compliance.pass ? 'module-status' : 'module-status not-done';
-    btnC.textContent = results.compliance.pass ? 'View certificate' : 'Retake assessment';
-  } else {
-    c.textContent = 'Not yet completed';
-    c.className = 'module-status not-done';
-    btnC.textContent = 'Start module';
-  }
+  jsonpRequest(RESULTS_WEBAPP_URL + '?action=list_modules')
+    .then(function(data){
+      allModules = data.modules || [];
+      if(allModules.length === 0){
+        container.innerHTML = '<p style="color:var(--muted);font-size:13.5px;">No training modules have been set up yet. Please check back later.</p>';
+        return;
+      }
+      container.innerHTML = allModules.map(function(m){
+        return '<div class="module-card" id="module-card-'+m.id+'">'+
+          '<div class="module-icon">'+m.icon+'</div>'+
+          '<h2>'+m.title+'</h2>'+
+          '<p>'+m.description+'</p>'+
+          '<div id="status-'+m.id+'" class="module-status not-done">Checking status…</div>'+
+          '<div class="module-meta"><span>Pass mark '+m.passPercentage+'%</span></div>'+
+          '<button class="btn btn-primary" id="btn-'+m.id+'" onclick="openModule(\''+m.id+'\')">Start module</button>'+
+        '</div>';
+      }).join('');
 
-  if(results.cyber.done){
-    cy.textContent = results.cyber.pass
-      ? 'Certified — ' + Math.round((results.cyber.score/results.cyber.total)*100) + '%'
+      allModules.forEach(function(m){ checkModuleStatusById(m.id, m.title); });
+    })
+    .catch(function(err){
+      container.innerHTML = '<p style="color:var(--danger);font-size:13.5px;">Could not load training modules: '+err+'</p>';
+    });
+}
+
+function checkModuleStatusById(moduleId, moduleTitle){
+  var url = RESULTS_WEBAPP_URL + '?action=check&empid=' + encodeURIComponent(user.empid) + '&module=' + encodeURIComponent(moduleTitle);
+  jsonpRequest(url)
+    .then(function(data){
+      if(data && data.found){
+        results[moduleId] = {
+          done:true, score:Number(data.score), total:Number(data.total),
+          pass: String(data.result).toLowerCase() === 'pass'
+        };
+      } else {
+        results[moduleId] = { done:false, score:0, total:0, pass:false };
+      }
+      updateModuleCardStatus(moduleId);
+    })
+    .catch(function(err){ console.error('Could not check prior result for', moduleId, err); });
+}
+
+function updateModuleCardStatus(moduleId){
+  var statusEl = document.getElementById('status-' + moduleId);
+  var btnEl = document.getElementById('btn-' + moduleId);
+  if(!statusEl || !btnEl) return;
+  var r = results[moduleId];
+
+  if(r && r.done){
+    statusEl.textContent = r.pass
+      ? 'Certified — ' + Math.round((r.score/r.total)*100) + '%'
       : 'Attempted — retake required';
-    cy.className = results.cyber.pass ? 'module-status' : 'module-status not-done';
-    btnCy.textContent = results.cyber.pass ? 'View certificate' : 'Retake assessment';
+    statusEl.className = r.pass ? 'module-status' : 'module-status not-done';
+    btnEl.textContent = r.pass ? 'View certificate' : 'Retake assessment';
   } else {
-    cy.textContent = 'Not yet completed';
-    cy.className = 'module-status not-done';
-    btnCy.textContent = 'Start module';
+    statusEl.textContent = 'Not yet completed';
+    statusEl.className = 'module-status not-done';
+    btnEl.textContent = 'Start module';
   }
 }
 
 /* ============================= MODULE NAVIGATION ============================= */
-function openModule(mod){
-  currentModule = mod;
+function openModule(moduleId){
+  currentModuleId = moduleId;
+  currentModuleData = null;
   currentTopicIndex = 0;
   quizAnswers = {};
   showScreen('module');
-  if(results[mod].done && results[mod].pass){
-    // Already passed — show the certificate again instead of allowing a retake
-    document.getElementById('module-wrap').innerHTML = '';
-    renderResult(results[mod].score, results[mod].total, true);
-    return;
-  }
-  renderTopic();
+  document.getElementById('module-wrap').innerHTML = '<p style="color:var(--muted);">Loading module content…</p>';
+
+  jsonpRequest(RESULTS_WEBAPP_URL + '?action=get_module_content&moduleId=' + encodeURIComponent(moduleId))
+    .then(function(data){
+      if(!data.found){
+        document.getElementById('module-wrap').innerHTML = '<p style="color:var(--danger);">This module could not be found. It may have been removed.</p>';
+        return;
+      }
+      currentModuleData = data;
+      var r = results[moduleId];
+      if(r && r.done && r.pass){
+        renderResult(r.score, r.total, true);
+        return;
+      }
+      renderTopic();
+    })
+    .catch(function(err){
+      document.getElementById('module-wrap').innerHTML = '<p style="color:var(--danger);">Could not load module content: '+err+'</p>';
+    });
 }
 
-function getTopics(){ return currentModule === 'compliance' ? complianceTopics : cyberTopics; }
-function getQuiz(){ return currentModule === 'compliance' ? complianceQuiz : cyberQuiz; }
-function getModuleTitle(){ return currentModule === 'compliance' ? 'Compliance & Workplace Conduct Awareness' : 'Cyber Security Awareness'; }
-function getPassMark(){ return currentModule === 'compliance' ? 10 : 20; }
+function getTopics(){ return currentModuleData ? currentModuleData.topics : []; }
+function getQuiz(){ return currentModuleData ? currentModuleData.questions : []; }
+function getModuleTitle(){ return currentModuleData ? currentModuleData.module.title : ''; }
+function getPassMark(){
+  if(!currentModuleData) return 0;
+  var total = getQuiz().length;
+  return Math.ceil(total * (currentModuleData.module.passPercentage / 100));
+}
 
 function renderTopic(){
   var topics = getTopics();
@@ -556,7 +603,7 @@ function renderTopic(){
     if(i === currentTopicIndex) cls += ' current';
     dots += '<div class="'+cls+'"></div>';
   }
-  var pointsHtml = t.points.map(function(p){ return '<li>'+p+'</li>'; }).join('');
+  var pointsHtml = (t.keyPoints || []).map(function(p){ return '<li>'+p+'</li>'; }).join('');
   var isLast = currentTopicIndex === topics.length - 1;
 
   wrap.innerHTML =
@@ -602,7 +649,7 @@ function renderQuiz(){
       return '<label><input type="radio" name="q'+idx+'" value="'+oi+'" onchange="setAnswer('+idx+','+oi+')"> '+opt+'</label>';
     }).join('');
     return '<div class="quiz-q"><div class="q-num">Question '+(idx+1)+' of '+quiz.length+'</div>'+
-      '<div class="q-text">'+item.q+'</div>'+
+      '<div class="q-text">'+item.questionText+'</div>'+
       '<div class="q-options">'+optsHtml+'</div></div>';
   }).join('');
 
@@ -627,10 +674,10 @@ function submitQuiz(){
   }
   var score = 0;
   quiz.forEach(function(item, idx){
-    if(quizAnswers[idx] === item.correct) score++;
+    if(quizAnswers[idx] === item.correctIndex) score++;
   });
   var pass = score >= getPassMark();
-  results[currentModule] = { done:true, score:score, total:quiz.length, pass:pass };
+  results[currentModuleId] = { done:true, score:score, total:quiz.length, pass:pass };
   reportResultToSheet(score, quiz.length, pass);
   renderResult(score, quiz.length, pass);
 }
@@ -717,12 +764,6 @@ function retakeQuiz(){
   renderQuiz();
 }
 
-/* ============================= PRIOR RESULT CHECK (prevents duplicate passes) ============================= */
-function checkPriorResults(){
-  checkModuleStatus('compliance');
-  checkModuleStatus('cyber');
-}
-
 /* JSONP helper — Google Apps Script GET requests are unreliable with fetch()
    due to CORS, so we load them as a <script> tag instead, which is immune
    to CORS restrictions entirely. */
@@ -753,27 +794,6 @@ function jsonpRequest(url){
   });
 }
 
-function checkModuleStatus(mod){
-  if(!RESULTS_WEBAPP_URL || RESULTS_WEBAPP_URL.indexOf('PASTE_YOUR') === 0) return;
-  var moduleTitle = mod === 'compliance' ? 'Compliance & Workplace Conduct Awareness' : 'Cyber Security Awareness';
-  var url = RESULTS_WEBAPP_URL + '?action=check&empid=' + encodeURIComponent(user.empid) + '&module=' + encodeURIComponent(moduleTitle);
-  jsonpRequest(url)
-    .then(function(data){
-      if(data && data.found){
-        results[mod] = {
-          done:true,
-          score:Number(data.score),
-          total:Number(data.total),
-          pass: String(data.result).toLowerCase() === 'pass'
-        };
-      } else {
-        results[mod] = { done:false, score:0, total: (mod === 'compliance' ? 15 : 25), pass:false };
-      }
-      updateHomeStatuses();
-    })
-    .catch(function(err){ console.error('Could not check prior result for', mod, err); });
-}
-
 /* ============================= ADMIN DASHBOARD ============================= */
 var adminRowsCache = [];
 var adminSearchTerm = '';
@@ -790,9 +810,12 @@ function loadAdminDashboard(){
     return;
   }
 
-  jsonpRequest(RESULTS_WEBAPP_URL + '?action=list')
-    .then(function(data){
-      adminRowsCache = data.rows || [];
+  Promise.all([
+    jsonpRequest(RESULTS_WEBAPP_URL + '?action=list'),
+    jsonpRequest(RESULTS_WEBAPP_URL + '?action=list_modules')
+  ]).then(function(responses){
+      adminRowsCache = responses[0].rows || [];
+      allModules = responses[1].modules || [];
       renderAdminTable(adminRowsCache);
     })
     .catch(function(err){
@@ -866,9 +889,13 @@ function renderAdminTable(allRows){
     ? allRows.filter(function(r){ return String(r.empid).toLowerCase().indexOf(term) !== -1; })
     : allRows;
 
-  var complianceRows = filteredRows.filter(function(r){ return r.module === COMPLIANCE_TITLE; });
-  var cyberRows = filteredRows.filter(function(r){ return r.module === CYBER_TITLE; });
   var failedRows = filteredRows.filter(function(r){ return r.result !== 'Pass'; });
+
+  var moduleSectionsHtml = allModules.map(function(m){
+    var rowsForModule = filteredRows.filter(function(r){ return r.module === m.title; });
+    return '<h2 style="color:var(--navy);font-size:17px;margin:26px 0 10px;">'+m.icon+' '+m.title+'</h2>'+
+      buildAdminSectionTable(rowsForModule, 'mod-'+m.id, false);
+  }).join('');
 
   wrap.innerHTML =
     '<h1 style="color:var(--navy);margin-bottom:4px;">Training Completion Records</h1>'+
@@ -884,20 +911,22 @@ function renderAdminTable(allRows){
       '</div>'+
     '</div>'+
 
-    '<h2 style="color:var(--navy);font-size:17px;margin:26px 0 10px;">📋 Compliance & Workplace Conduct Awareness</h2>'+
-    buildAdminSectionTable(complianceRows, 'compliance', false)+
+    (allModules.length === 0
+      ? '<p style="color:var(--muted);font-size:13.5px;margin:20px 0;">No training modules exist yet — use "Manage Training Modules" below to create one, or click "Seed Default Content" to restore the original Compliance and Cyber Security modules.</p>'
+      : moduleSectionsHtml)+
 
-    '<h2 style="color:var(--navy);font-size:17px;margin:30px 0 10px;">🛡️ Cyber Security Awareness</h2>'+
-    buildAdminSectionTable(cyberRows, 'cyber', false)+
-
-    '<h2 style="color:var(--danger);font-size:17px;margin:30px 0 10px;">⚠️ Failed / Retake Needed (both modules)</h2>'+
+    '<h2 style="color:var(--danger);font-size:17px;margin:30px 0 10px;">⚠️ Failed / Retake Needed (all modules)</h2>'+
     buildAdminSectionTable(failedRows, 'failed', true)+
 
     '<h2 style="color:var(--navy);font-size:17px;margin:34px 0 10px;">👤 Manage Admin Users</h2>'+
-    '<div id="admin-users-section"><p style="color:var(--muted);font-size:13.5px;">Loading admin list…</p></div>';
+    '<div id="admin-users-section"><p style="color:var(--muted);font-size:13.5px;">Loading admin list…</p></div>'+
+
+    '<h2 style="color:var(--navy);font-size:17px;margin:34px 0 10px;">📚 Manage Training Modules</h2>'+
+    '<div id="admin-modules-section"><p style="color:var(--muted);font-size:13.5px;">Loading modules…</p></div>';
 
   populatePrefixDropdown(); // in case the login form hasn't been opened yet this session
   renderAdminUsersSection();
+  renderAdminModulesSection();
 }
 
 function renderAdminUsersSection(){
@@ -1089,4 +1118,329 @@ function saveModifyRow(rowNum, sectionPrefix){
     console.error('Could not save row', err);
     loadAdminDashboard();
   });
+}
+
+/* ============================= ADMIN: MANAGE TRAINING MODULES ============================= */
+var currentEditingModuleId = null; // which module's content editor is currently open, if any
+
+function postToBackend(payload){
+  return fetch(RESULTS_WEBAPP_URL, {
+    method:'POST',
+    mode:'no-cors',
+    headers:{ 'Content-Type':'text/plain;charset=utf-8' },
+    body: JSON.stringify(payload)
+  });
+}
+
+function renderAdminModulesSection(){
+  var section = document.getElementById('admin-modules-section');
+  if(!section) return;
+
+  var moduleListHtml = allModules.length === 0
+    ? '<p style="color:var(--muted);font-size:13.5px;">No modules yet.</p>'
+    : '<div class="admin-table-wrap" style="margin-bottom:18px;"><table class="admin-table">'+
+        '<thead><tr><th>Icon</th><th>Title</th><th>Description</th><th>Pass %</th><th>Action</th></tr></thead>'+
+        '<tbody>'+
+          allModules.map(function(m){
+            return '<tr>'+
+              '<td style="font-size:20px;">'+m.icon+'</td>'+
+              '<td>'+m.title+'</td>'+
+              '<td style="max-width:280px;white-space:normal;">'+m.description+'</td>'+
+              '<td>'+m.passPercentage+'%</td>'+
+              '<td>'+
+                '<button class="btn-mini" onclick="openModuleContentEditor(\''+m.id+'\')">Manage content</button> '+
+                '<button class="btn-mini" onclick="startEditModule(\''+m.id+'\')">Edit</button> '+
+                '<button class="btn-mini" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger-bg);" onclick="deleteModuleConfirm(\''+m.id+'\')">Delete</button>'+
+              '</td>'+
+            '</tr>';
+          }).join('')+
+        '</tbody>'+
+      '</table></div>';
+
+  section.innerHTML =
+    moduleListHtml+
+    '<div class="admin-table-wrap" style="padding:20px 22px;margin-bottom:16px;">'+
+      '<div style="font-size:13px;font-weight:800;color:var(--navy);margin-bottom:12px;text-transform:uppercase;letter-spacing:.5px;">Create a new module</div>'+
+      '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end;">'+
+        '<div><label style="display:block;font-size:11.5px;font-weight:700;color:var(--navy);margin-bottom:5px;">Icon (emoji)</label>'+
+          '<input id="new-module-icon" type="text" placeholder="📘" style="width:60px;padding:10px;border:1.5px solid var(--border);border-radius:8px;"></div>'+
+        '<div style="flex:1;min-width:180px;"><label style="display:block;font-size:11.5px;font-weight:700;color:var(--navy);margin-bottom:5px;">Title</label>'+
+          '<input id="new-module-title" type="text" placeholder="e.g. Fire Safety Awareness" style="width:100%;padding:10px;border:1.5px solid var(--border);border-radius:8px;"></div>'+
+        '<div><label style="display:block;font-size:11.5px;font-weight:700;color:var(--navy);margin-bottom:5px;">Pass %</label>'+
+          '<input id="new-module-pass" type="number" min="1" max="100" value="70" style="width:80px;padding:10px;border:1.5px solid var(--border);border-radius:8px;"></div>'+
+      '</div>'+
+      '<div style="margin-top:10px;"><label style="display:block;font-size:11.5px;font-weight:700;color:var(--navy);margin-bottom:5px;">Description</label>'+
+        '<input id="new-module-description" type="text" placeholder="Short description shown on the home page card" style="width:100%;padding:10px;border:1.5px solid var(--border);border-radius:8px;"></div>'+
+      '<div class="modal-error" id="add-module-error" style="margin-top:8px;"></div>'+
+      '<button class="btn btn-primary" style="margin-top:12px;" onclick="createModuleSubmit()">+ Create Module</button>'+
+    '</div>'+
+    '<div style="text-align:center;margin-bottom:10px;">'+
+      '<button class="btn btn-ghost" onclick="seedDefaultContent()">🌱 Seed Default Content (restores original Compliance &amp; Cyber Security modules)</button>'+
+    '</div>'+
+    '<div id="module-content-editor"></div>';
+}
+
+function createModuleSubmit(){
+  var icon = document.getElementById('new-module-icon').value.trim() || '📘';
+  var title = document.getElementById('new-module-title').value.trim();
+  var description = document.getElementById('new-module-description').value.trim();
+  var passPct = Number(document.getElementById('new-module-pass').value);
+  var errEl = document.getElementById('add-module-error');
+
+  if(!title || !description){
+    errEl.textContent = 'Please fill in a title and description.';
+    return;
+  }
+  if(!passPct || passPct < 1 || passPct > 100){
+    errEl.textContent = 'Pass percentage must be between 1 and 100.';
+    return;
+  }
+  errEl.textContent = '';
+
+  postToBackend({ action:'create_module', icon:icon, title:title, description:description, passPercentage:passPct })
+    .then(function(){ setTimeout(loadAdminDashboard, 800); })
+    .catch(function(err){ errEl.textContent = 'Could not create module: ' + err; });
+}
+
+function startEditModule(moduleId){
+  var m = allModules.filter(function(x){ return x.id === moduleId; })[0];
+  if(!m) return;
+  var newTitle = prompt('Module title:', m.title);
+  if(newTitle === null) return;
+  var newDescription = prompt('Description:', m.description);
+  if(newDescription === null) return;
+  var newIcon = prompt('Icon (emoji):', m.icon);
+  if(newIcon === null) return;
+  var newPass = prompt('Pass percentage (1-100):', m.passPercentage);
+  if(newPass === null) return;
+
+  postToBackend({
+    action:'update_module', id:moduleId,
+    title:newTitle, description:newDescription, icon:newIcon, passPercentage:Number(newPass)
+  }).then(function(){ setTimeout(loadAdminDashboard, 800); });
+}
+
+function deleteModuleConfirm(moduleId){
+  var m = allModules.filter(function(x){ return x.id === moduleId; })[0];
+  var name = m ? m.title : 'this module';
+  if(!confirm('Delete "'+name+'"? This will also permanently delete all of its topics and quiz questions, and cannot be undone.')) return;
+
+  postToBackend({ action:'delete_module', moduleId:moduleId })
+    .then(function(){ setTimeout(loadAdminDashboard, 800); });
+}
+
+/* ---------------- Module content editor (topics + questions) ---------------- */
+
+function openModuleContentEditor(moduleId){
+  currentEditingModuleId = moduleId;
+  var editorEl = document.getElementById('module-content-editor');
+  editorEl.innerHTML = '<p style="color:var(--muted);font-size:13.5px;">Loading module content…</p>';
+  editorEl.scrollIntoView({ behavior:'smooth', block:'start' });
+
+  jsonpRequest(RESULTS_WEBAPP_URL + '?action=get_module_content&moduleId=' + encodeURIComponent(moduleId))
+    .then(function(data){
+      if(!data.found){
+        editorEl.innerHTML = '<p style="color:var(--danger);">Module not found.</p>';
+        return;
+      }
+      renderModuleContentEditor(data);
+    })
+    .catch(function(err){
+      editorEl.innerHTML = '<p style="color:var(--danger);">Could not load module content: '+err+'</p>';
+    });
+}
+
+function renderModuleContentEditor(data){
+  var editorEl = document.getElementById('module-content-editor');
+  var module = data.module, topics = data.topics, questions = data.questions;
+
+  var topicsHtml = topics.length === 0
+    ? '<p style="color:var(--muted);font-size:13px;">No topics yet.</p>'
+    : topics.map(function(t){
+        return '<div style="border:1px solid var(--border);border-radius:10px;padding:12px 16px;margin-bottom:8px;">'+
+          '<div style="display:flex;justify-content:space-between;align-items:center;">'+
+            '<div><b>'+t.icon+' '+t.title+'</b> <span style="color:var(--muted);font-size:12px;">(order '+t.order+')</span></div>'+
+            '<div><button class="btn-mini" onclick="editTopicPrompt(\''+t.id+'\')">Edit</button> '+
+              '<button class="btn-mini" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger-bg);" onclick="deleteTopicConfirm(\''+t.id+'\')">Delete</button></div>'+
+          '</div>'+
+        '</div>';
+      }).join('');
+
+  var questionsHtml = questions.length === 0
+    ? '<p style="color:var(--muted);font-size:13px;">No questions yet.</p>'
+    : questions.map(function(q){
+        return '<div style="border:1px solid var(--border);border-radius:10px;padding:12px 16px;margin-bottom:8px;">'+
+          '<div style="display:flex;justify-content:space-between;align-items:center;">'+
+            '<div style="max-width:70%;">'+(q.order)+'. '+q.questionText+' <span style="color:var(--success);font-size:12px;">(correct: '+q.options[q.correctIndex]+')</span></div>'+
+            '<div><button class="btn-mini" onclick="editQuestionPrompt(\''+q.id+'\')">Edit</button> '+
+              '<button class="btn-mini" style="background:var(--danger-bg);color:var(--danger);border-color:var(--danger-bg);" onclick="deleteQuestionConfirm(\''+q.id+'\')">Delete</button></div>'+
+          '</div>'+
+        '</div>';
+      }).join('');
+
+  editorEl.innerHTML =
+    '<div style="border-top:2px dashed var(--border);margin-top:24px;padding-top:20px;">'+
+      '<h3 style="color:var(--navy);">Editing content for: '+module.icon+' '+module.title+'</h3>'+
+
+      '<div style="font-size:13px;font-weight:800;color:var(--navy);margin:16px 0 8px;text-transform:uppercase;">Topics ('+topics.length+')</div>'+
+      topicsHtml+
+      '<div style="display:flex;gap:8px;margin-top:10px;">'+
+        '<button class="btn btn-outline" onclick="addTopicPrompt(\''+module.id+'\')">+ Add Topic</button>'+
+      '</div>'+
+
+      '<div style="font-size:13px;font-weight:800;color:var(--navy);margin:24px 0 8px;text-transform:uppercase;">Quiz Questions ('+questions.length+')</div>'+
+      questionsHtml+
+      '<div style="display:flex;gap:8px;margin-top:10px;">'+
+        '<button class="btn btn-outline" onclick="addQuestionPrompt(\''+module.id+'\')">+ Add Question</button>'+
+      '</div>'+
+
+      '<div style="text-align:center;margin-top:20px;">'+
+        '<button class="btn-ghost btn" style="border:none;" onclick="document.getElementById(\'module-content-editor\').innerHTML=\'\';">Close editor</button>'+
+      '</div>'+
+    '</div>';
+}
+
+function addTopicPrompt(moduleId){
+  var icon = prompt('Topic icon (emoji):', '📌');
+  if(icon === null) return;
+  var title = prompt('Topic title:');
+  if(!title) return;
+  var body = prompt('Topic body (main explanation paragraph):');
+  if(!body) return;
+  var keyPointsRaw = prompt('Key points, separated by " || " (e.g. Point one || Point two || Point three):');
+  if(keyPointsRaw === null) return;
+  var example = prompt('Real-world example:') || '';
+  var tip = prompt('Hover tip (short one-line summary):') || '';
+  var order = prompt('Order (position number, e.g. 1, 2, 3):', '1');
+
+  var keyPoints = keyPointsRaw.split('||').map(function(s){ return s.trim(); }).filter(Boolean);
+
+  postToBackend({
+    action:'create_topic', moduleId:moduleId, order:Number(order)||1,
+    icon:icon, title:title, body:body, keyPoints:keyPoints, example:example, tip:tip
+  }).then(function(){ setTimeout(function(){ openModuleContentEditor(moduleId); }, 800); });
+}
+
+function editTopicPrompt(topicId){
+  var t = currentModuleData && currentModuleData.topics ? currentModuleData.topics.filter(function(x){return x.id===topicId;})[0] : null;
+  // Fall back: find from last-rendered editor data via a fresh fetch if not in currentModuleData
+  var moduleId = currentEditingModuleId;
+  jsonpRequest(RESULTS_WEBAPP_URL + '?action=get_module_content&moduleId=' + encodeURIComponent(moduleId))
+    .then(function(data){
+      var topic = data.topics.filter(function(x){ return x.id === topicId; })[0];
+      if(!topic) return;
+      var icon = prompt('Topic icon:', topic.icon); if(icon===null) return;
+      var title = prompt('Title:', topic.title); if(title===null) return;
+      var body = prompt('Body:', topic.body); if(body===null) return;
+      var keyPointsRaw = prompt('Key points, separated by " || ":', topic.keyPoints.join(' || ')); if(keyPointsRaw===null) return;
+      var example = prompt('Example:', topic.example); if(example===null) return;
+      var tip = prompt('Hover tip:', topic.tip); if(tip===null) return;
+      var order = prompt('Order:', topic.order); if(order===null) return;
+
+      var keyPoints = keyPointsRaw.split('||').map(function(s){ return s.trim(); }).filter(Boolean);
+
+      postToBackend({
+        action:'update_topic', id:topicId, order:Number(order)||1,
+        icon:icon, title:title, body:body, keyPoints:keyPoints, example:example, tip:tip
+      }).then(function(){ setTimeout(function(){ openModuleContentEditor(moduleId); }, 800); });
+    });
+}
+
+function deleteTopicConfirm(topicId){
+  if(!confirm('Delete this topic?')) return;
+  var moduleId = currentEditingModuleId;
+  postToBackend({ action:'delete_topic', topicId:topicId })
+    .then(function(){ setTimeout(function(){ openModuleContentEditor(moduleId); }, 800); });
+}
+
+function addQuestionPrompt(moduleId){
+  var questionText = prompt('Question text:');
+  if(!questionText) return;
+  var opt1 = prompt('Option 1:'); if(opt1===null) return;
+  var opt2 = prompt('Option 2:'); if(opt2===null) return;
+  var opt3 = prompt('Option 3:'); if(opt3===null) return;
+  var opt4 = prompt('Option 4:'); if(opt4===null) return;
+  var correctIndex = prompt('Which option is correct? Enter 0, 1, 2 or 3:', '0');
+  var order = prompt('Order (position number):', '1');
+
+  postToBackend({
+    action:'create_question', moduleId:moduleId, order:Number(order)||1,
+    questionText:questionText, options:[opt1,opt2,opt3,opt4], correctIndex:Number(correctIndex)||0
+  }).then(function(){ setTimeout(function(){ openModuleContentEditor(moduleId); }, 800); });
+}
+
+function editQuestionPrompt(questionId){
+  var moduleId = currentEditingModuleId;
+  jsonpRequest(RESULTS_WEBAPP_URL + '?action=get_module_content&moduleId=' + encodeURIComponent(moduleId))
+    .then(function(data){
+      var q = data.questions.filter(function(x){ return x.id === questionId; })[0];
+      if(!q) return;
+      var questionText = prompt('Question text:', q.questionText); if(questionText===null) return;
+      var opt1 = prompt('Option 1:', q.options[0]); if(opt1===null) return;
+      var opt2 = prompt('Option 2:', q.options[1]); if(opt2===null) return;
+      var opt3 = prompt('Option 3:', q.options[2]); if(opt3===null) return;
+      var opt4 = prompt('Option 4:', q.options[3]); if(opt4===null) return;
+      var correctIndex = prompt('Correct option (0-3):', q.correctIndex); if(correctIndex===null) return;
+      var order = prompt('Order:', q.order); if(order===null) return;
+
+      postToBackend({
+        action:'update_question', id:questionId, order:Number(order)||1,
+        questionText:questionText, options:[opt1,opt2,opt3,opt4], correctIndex:Number(correctIndex)||0
+      }).then(function(){ setTimeout(function(){ openModuleContentEditor(moduleId); }, 800); });
+    });
+}
+
+function deleteQuestionConfirm(questionId){
+  if(!confirm('Delete this question?')) return;
+  var moduleId = currentEditingModuleId;
+  postToBackend({ action:'delete_question', questionId:questionId })
+    .then(function(){ setTimeout(function(){ openModuleContentEditor(moduleId); }, 800); });
+}
+
+/* ---------------- Seed default content (migrates original hardcoded modules into the Sheet) ---------------- */
+
+function seedDefaultContent(){
+  if(!confirm('This will create the original "Compliance & Workplace Conduct Awareness" and "Cyber Security Awareness" modules with all their topics and questions. Continue?')) return;
+
+  seedOneModule('📋', COMPLIANCE_TITLE, 'Code of conduct, anti-harassment, anti-discrimination, DEI, workplace respect, whistleblower protections, data confidentiality and conflict of interest.', 67, seedComplianceTopics, seedComplianceQuiz)
+    .then(function(){
+      return seedOneModule('🛡️', CYBER_TITLE, 'Phishing, smishing, vishing, quishing, BEC, social engineering, passwords & passkeys, MFA fatigue, data handling and ransomware defense.', 80, seedCyberTopics, seedCyberQuiz);
+    })
+    .then(function(){
+      alert('Default content seeded successfully.');
+      loadAdminDashboard();
+    })
+    .catch(function(err){
+      alert('Seeding failed partway through: ' + err + '. Check the Modules/Topics/Questions tabs in your Sheet to see what was created so far.');
+      loadAdminDashboard();
+    });
+}
+
+function seedOneModule(icon, title, description, passPct, topicsArr, quizArr){
+  return postToBackend({ action:'create_module', icon:icon, title:title, description:description, passPercentage:passPct })
+    .then(function(){
+      return new Promise(function(resolve){ setTimeout(resolve, 1000); });
+    })
+    .then(function(){
+      return jsonpRequest(RESULTS_WEBAPP_URL + '?action=list_modules');
+    })
+    .then(function(data){
+      var mod = (data.modules || []).filter(function(m){ return m.title === title; })[0];
+      if(!mod) throw new Error('Could not find newly created module "' + title + '"');
+      var moduleId = mod.id;
+
+      var topicPromises = topicsArr.map(function(t, idx){
+        return postToBackend({
+          action:'create_topic', moduleId:moduleId, order:idx+1,
+          icon:t.icon, title:t.title, body:t.body, keyPoints:t.points, example:t.example, tip:t.tip
+        });
+      });
+      var questionPromises = quizArr.map(function(q, idx){
+        return postToBackend({
+          action:'create_question', moduleId:moduleId, order:idx+1,
+          questionText:q.q, options:q.options, correctIndex:q.correct
+        });
+      });
+      return Promise.all(topicPromises.concat(questionPromises));
+    });
 }
